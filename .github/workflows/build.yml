@@ -1,0 +1,79 @@
+name: Build
+
+on:
+  pull_request:
+  push:
+    tags: ["*"]
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        machine: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: shellcheck -x ./*.sh
+      - run: ./build.sh ${{ matrix.machine }}
+      - name: Compare with SHA256SUMS
+        working-directory: out
+        run: |
+          sha256sum vmlinux-*-${{ matrix.machine }}
+          grep -- '-${{ matrix.machine }}$' ../SHA256SUMS | sha256sum --check --strict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-${{ matrix.machine }}
+          path: out/
+          if-no-files-found: error
+
+  source:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: ./build.sh source
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source
+          path: out/
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [kernel, source]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - name: Check that the tag names this kernel
+        run: |
+          . ./kernel.env
+          test "$GITHUB_REF_NAME" = "$LINUX_VERSION-offbox.$REVISION"
+          cp SHA256SUMS out/
+          cd out && sha256sum --check --strict SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/vmlinux-*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ./kernel.env
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Linux $LINUX_VERSION, built from amazonlinux/linux@$LINUX_COMMIT." out/*
